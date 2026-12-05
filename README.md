@@ -4,6 +4,16 @@ A small macOS CLI that lists open TCP/UDP ports, the process that owns each
 port (including its effective UID/GID, resolved account names, and path), and
 the clients connected to it.
 
+```sh
+$ lop
+PORT   TYPE  PROTO  STATE   LOCAL            PID    PPID   NAME    USER       GROUP       PATH                     CLIENTS
+-----  ----  -----  ------  ---------------  -----  -----  ------  ---------  ----------  -----------------------  -------------------
+22     TCP   IPv4   LISTEN  *:22             612    1      sshd    0 (root)   0 (wheel)   /usr/sbin/sshd           -
+443    TCP   IPv6   LISTEN  *:443            710    1      nginx   501 (nat)  20 (staff)  /opt/homebrew/bin/nginx  [::1]:53709
+54321  TCP   IPv4   LISTEN  127.0.0.1:54321  16506  16500  Python  501 (nat)  20 (staff)  .../MacOS/Python         127.0.0.1:53708
+54323  UDP   IPv4   -       127.0.0.1:54323  16506  16500  Python  501 (nat)  20 (staff)  .../MacOS/Python         -
+```
+
 `lop.swift` talks to macOS libproc through the `Darwin` module and resolves
 account names with libc's `user_from_uid` / `group_from_gid` (`pwcache(3)`).
 `Info.plist` carries the version.
@@ -46,16 +56,7 @@ terminal it also prints a warning.
 
 ## Output
 
-One row per open port, sorted by port number ascending:
-
-```
-PORT   TYPE  PROTO  STATE   LOCAL            PID    PPID   NAME    USER       GROUP       PATH                     CLIENTS
------  ----  -----  ------  ---------------  -----  -----  ------  ---------  ----------  -----------------------  -------------------
-22     TCP   IPv4   LISTEN  *:22             612    1      sshd    0 (root)   0 (wheel)   /usr/sbin/sshd           -
-443    TCP   IPv6   LISTEN  *:443            710    1      nginx   501 (nat)  20 (staff)  /opt/homebrew/bin/nginx  [::1]:53709
-54321  TCP   IPv4   LISTEN  127.0.0.1:54321  16506  16500  Python  501 (nat)  20 (staff)  .../MacOS/Python         127.0.0.1:53708
-54323  UDP   IPv4   -       127.0.0.1:54323  16506  16500  Python  501 (nat)  20 (staff)  .../MacOS/Python         -
-```
+One row per open port, sorted by port number ascending.
 
 | Column    | Meaning                                                       |
 | --------- | ------------------------------------------------------------- |
@@ -91,21 +92,10 @@ PORT   TYPE  PROTO  STATE   LOCAL            PID    PPID   NAME    USER       GR
   `user_from_uid` / `group_from_gid`. If an ID cannot be resolved, only the
   numeric ID is shown.
 
-## Requirements
+## Contributing
 
-- macOS
-- Xcode or the Command Line Tools (for `swiftc`)
-
-## Make targets
-
-| Target        | Action                                                          |
-| ------------- | --------------------------------------------------------------- |
-| `all`/`build` | Build the release binary (`./lop`)                              |
-| `release`     | Build the release binary                                        |
-| `debug`       | Build a debug binary                                            |
-| `universal`   | Build a universal `arm64` + `x86_64` binary                     |
-| `run`         | Build and run                                                   |
-| `clean`       | Remove build outputs, `.DS_Store`, and stray compiler artifacts |
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, and
+[RELEASE.md](RELEASE.md) for the release process.
 
 ## License
 
