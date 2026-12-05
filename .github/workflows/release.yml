@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Validate tag and extract version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' does not match the required vX.X.X format (for example v1.2.3)."
+            exit 1
+          fi
+          echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Info.plist version
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          short="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)"
+          bundle="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)"
+          echo "CFBundleShortVersionString: $short"
+          echo "CFBundleVersion: $bundle"
+          if [[ "$short" != "$VERSION" || "$bundle" != "$VERSION" ]]; then
+            echo "::error::Info.plist reports '$short'/'$bundle' but the tag is '$VERSION'. Commit the version bump before tagging."
+            exit 1
+          fi
+
+      - name: Build universal binary
+        run: make universal
+
+      - name: Verify embedded version
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          output="$(./lop --version)"
+          echo "$output"
+          if [[ "$output" != "lop $VERSION" ]]; then
+            echo "::error::Expected 'lop $VERSION', got '$output'."
+            exit 1
+          fi
+
+      - name: Package artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          mkdir -p dist
+          asset="lop-${VERSION}-macos-universal"
+          tar -czf "dist/${asset}.tar.gz" lop
+          (cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.sha256")
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --generate-notes \
+            dist/*
+
+      - name: Generate Homebrew formula
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          sha256="$(awk '{print $1}' "dist/lop-${VERSION}-macos-universal.sha256")"
+          cat > lop.rb <<EOF
+          class Lop < Formula
+            desc "List open TCP/UDP ports and their owning processes"
+            homepage "https://github.com/natritmeyer/lop"
+            url "https://github.com/natritmeyer/lop/releases/download/v${VERSION}/lop-${VERSION}-macos-universal.tar.gz"
+            sha256 "${sha256}"
+            license "MIT"
+
+            def install
+              bin.install "lop"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/lop --version")
+            end
+          end
+          EOF
+
+      - name: Upload Homebrew formula
+        uses: actions/upload-artifact@v7
+        with:
+          name: lop-homebrew-formula
+          path: lop.rb
+          if-no-files-found: error
+
