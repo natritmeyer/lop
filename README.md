@@ -8,25 +8,25 @@ This is the Swift implementation: `lop.swift` talks to macOS libproc through
 the `Darwin` module and resolves account names with libc's `user_from_uid` /
 `group_from_gid` (`pwcache(3)`). `Info.plist` carries the version.
 
-## Build
+## Install
 
 ```sh
-make            # release binary -> ./lop
-make debug      # debug binary -> ./lop
-make universal  # universal arm64 + x86_64 binary -> ./lop
+brew install natritmeyer/tap/lop
 ```
-
-`make universal` builds both architecture slices with `swiftc` and combines them
-with `lipo`. `MACOS_MIN` sets the minimum deployment target (default `11.0`).
-
-All `make` builds embed `Info.plist` in the executable (`__TEXT,__info_plist`),
-so `--version` reads `CFBundleShortVersionString` through `Bundle.main` even
-after the binary is copied elsewhere.
 
 ## Run
 
 ```sh
-sudo ./lop
+$ lop
+```
+
+Run it as your normal user to list the ports owned by your own processes; no
+elevated privileges are required.
+
+For the full picture, including ports owned by system daemons and other users:
+
+```sh
+$ sudo lop
 ```
 
 `sudo` is needed to see ports owned by system daemons and other users.
