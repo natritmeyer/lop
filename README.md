@@ -4,9 +4,20 @@ A small macOS CLI that lists open TCP/UDP ports, the process that owns each
 port (including its effective UID/GID, resolved account names, and path), and
 the clients connected to it.
 
-This is the Swift implementation: `lop.swift` talks to macOS libproc through
-the `Darwin` module and resolves account names with libc's `user_from_uid` /
-`group_from_gid` (`pwcache(3)`). `Info.plist` carries the version.
+`lop.swift` talks to macOS libproc through the `Darwin` module and resolves
+account names with libc's `user_from_uid` / `group_from_gid` (`pwcache(3)`).
+`Info.plist` carries the version.
+
+## Why lop?
+
+Several tools show you part of the picture: `netstat` shows network
+connections, `lsof` lists open sockets, and `ps` tells you about processes. But
+none of them gives you all of it, so answering "what is listening on this port,
+which process owns it, who is connected, and as which user and group?" means
+running several commands and stitching their output together.
+
+`lop` is a convenience: it combines that information into one command and
+prints exactly the output I want, one row per open port.
 
 ## Install
 
