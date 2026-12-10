@@ -48,17 +48,7 @@ private let TSI_S_FIN_WAIT_2_VALUE = Int32(TSI_S_FIN_WAIT_2)
 private let TSI_S_TIME_WAIT_VALUE = Int32(TSI_S_TIME_WAIT)
 private let TSI_S_RESERVED_VALUE = Int32(TSI_S_RESERVED)
 
-private let activeTcpStates: Set<Int32> = [
-    TSI_S_SYN_RECEIVED_VALUE,
-    TSI_S_ESTABLISHED_VALUE,
-    TSI_S_CLOSE_WAIT_VALUE,
-    TSI_S_FIN_WAIT_1_VALUE,
-    TSI_S_CLOSING_VALUE,
-    TSI_S_LAST_ACK_VALUE,
-    TSI_S_FIN_WAIT_2_VALUE,
-]
-
-// MARK: - Basic types
+// MARK: - Model
 
 private enum IpVer: Int, Hashable {
     case v4
@@ -84,6 +74,67 @@ private enum Transport: Int, Hashable {
     }
 }
 
+private enum TcpState: Equatable {
+    case closed
+    case listen
+    case synSent
+    case synReceived
+    case established
+    case closeWait
+    case finWait1
+    case closing
+    case lastAck
+    case finWait2
+    case timeWait
+    case reserved
+    case unknown(Int32)
+
+    init(_ raw: Int32) {
+        switch raw {
+        case TSI_S_CLOSED_VALUE: self = .closed
+        case TSI_S_LISTEN_VALUE: self = .listen
+        case TSI_S_SYN_SENT_VALUE: self = .synSent
+        case TSI_S_SYN_RECEIVED_VALUE: self = .synReceived
+        case TSI_S_ESTABLISHED_VALUE: self = .established
+        case TSI_S_CLOSE_WAIT_VALUE: self = .closeWait
+        case TSI_S_FIN_WAIT_1_VALUE: self = .finWait1
+        case TSI_S_CLOSING_VALUE: self = .closing
+        case TSI_S_LAST_ACK_VALUE: self = .lastAck
+        case TSI_S_FIN_WAIT_2_VALUE: self = .finWait2
+        case TSI_S_TIME_WAIT_VALUE: self = .timeWait
+        case TSI_S_RESERVED_VALUE: self = .reserved
+        default: self = .unknown(raw)
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .closed: return "CLOSED"
+        case .listen: return "LISTEN"
+        case .synSent: return "SYN_SENT"
+        case .synReceived: return "SYN_RCVD"
+        case .established: return "ESTABLISHED"
+        case .closeWait: return "CLOSE_WAIT"
+        case .finWait1: return "FIN_WAIT_1"
+        case .closing: return "CLOSING"
+        case .lastAck: return "LAST_ACK"
+        case .finWait2: return "FIN_WAIT_2"
+        case .timeWait: return "TIME_WAIT"
+        case .reserved: return "RESERVED"
+        case .unknown: return "UNKNOWN"
+        }
+    }
+
+    var isActivePeer: Bool {
+        switch self {
+        case .synReceived, .established, .closeWait, .finWait1, .closing, .lastAck, .finWait2:
+            return true
+        case .closed, .listen, .synSent, .timeWait, .reserved, .unknown:
+            return false
+        }
+    }
+}
+
 private struct IpAddr: Hashable {
     let version: IpVer
     let bytes: [UInt8]
@@ -99,7 +150,17 @@ private struct IpAddr: Hashable {
     }
 }
 
-// MARK: - Socket model
+private struct ServiceKey: Hashable {
+    let family: IpVer
+    let transport: Transport
+    let port: UInt16
+}
+
+private struct SeenKey: Hashable {
+    let service: ServiceKey
+    let pid: Int32
+    let localAddress: IpAddr
+}
 
 private struct Socket {
     let pid: Int32
@@ -112,7 +173,7 @@ private struct Socket {
     let localPort: UInt16
     let remoteAddr: IpAddr
     let remotePort: UInt16
-    let state: Int32?
+    let state: TcpState?
 
     init?(
         fdinfo si: socket_fdinfo,
@@ -137,12 +198,12 @@ private struct Socket {
 
         let kind = si.psi.soi_kind
         let ini: in_sockinfo
-        var state: Int32? = nil
+        var state: TcpState?
 
         if transport == .tcp && (kind == Int32(SOCKINFO_TCP) || kind == Int32(SOCKINFO_IN)) {
             let tcp = si.psi.soi_proto.pri_tcp
             ini = tcp.tcpsi_ini
-            state = tcp.tcpsi_state
+            state = TcpState(tcp.tcpsi_state)
         } else if transport == .udp && kind == Int32(SOCKINFO_IN) {
             ini = si.psi.soi_proto.pri_in
         } else {
@@ -155,17 +216,17 @@ private struct Socket {
         self.gid = gid
         self.family = family
         self.transport = transport
-        self.localAddr = readAddr(ini, family: family, foreign: false)
-        self.localPort = readPort(ini.insi_lport)
-        self.remoteAddr = readAddr(ini, family: family, foreign: true)
-        self.remotePort = readPort(ini.insi_fport)
+        self.localAddr = IpAddr(ini: ini, family: family, foreign: false)
+        self.localPort = Self.port(from: ini.insi_lport)
+        self.remoteAddr = IpAddr(ini: ini, family: family, foreign: true)
+        self.remotePort = Self.port(from: ini.insi_fport)
         self.state = state
     }
 
     var isOpen: Bool {
         if localPort == 0 { return false }
         switch transport {
-        case .tcp: return state == TSI_S_LISTEN_VALUE
+        case .tcp: return state == .listen
         case .udp: return !hasPeer
         }
     }
@@ -177,431 +238,412 @@ private struct Socket {
     var isActivePeer: Bool {
         if !hasPeer || isOpen { return false }
         switch transport {
-        case .tcp:
-            guard let state else { return false }
-            return activeTcpStates.contains(state)
-        case .udp:
-            return true
+        case .tcp: return state?.isActivePeer == true
+        case .udp: return true
         }
+    }
+
+    var serviceKey: ServiceKey {
+        ServiceKey(family: family, transport: transport, port: localPort)
+    }
+
+    var localEndpoint: String {
+        localAddr.isUnspecified ? "*:\(localPort)" : localAddr.endpoint(port: localPort)
+    }
+
+    private static func port(from raw: Int32) -> UInt16 {
+        UInt16(bigEndian: UInt16(truncatingIfNeeded: raw))
     }
 }
 
-private struct Row {
+private struct Row: Comparable {
+    static let headers = [
+        "PORT", "TYPE", "PROTO", "STATE", "LOCAL", "PID", "PPID", "NAME", "USER", "GROUP", "PATH",
+        "CLIENTS",
+    ]
+
     let port: UInt16
     let transport: Transport
     let family: IpVer
-    let state: Int32?
+    let state: TcpState?
     let local: String
     let pid: Int32
     let ppid: Int32
-    var name: String
+    let name: String
     let user: String
     let group: String
-    var path: String
+    let path: String
     let clients: [String]
-}
 
-private struct ClientKey: Hashable {
-    let family: IpVer
-    let transport: Transport
-    let port: UInt16
-}
-
-private struct SeenKey: Hashable {
-    let family: IpVer
-    let transport: Transport
-    let port: UInt16
-    let pid: Int32
-    let localAddr: IpAddr
-}
-
-private typealias Clients = [ClientKey: [(IpAddr, String)]]
-
-// MARK: - libproc helpers
-
-private func readPort(_ raw: Int32) -> UInt16 {
-    return UInt16(bigEndian: UInt16(truncatingIfNeeded: raw))
-}
-
-private func readAddr(_ ini: in_sockinfo, family: IpVer, foreign: Bool) -> IpAddr {
-    let v4 = (ini.insi_vflag & UInt8(INI_IPV4)) != 0
-    let v6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0
-
-    let version: IpVer
-    if v4 && !v6 {
-        version = .v4
-    } else if v6 {
-        version = .v6
-    } else {
-        version = family
+    var cells: [String] {
+        [
+            String(port),
+            transport.label,
+            family.label,
+            state?.label ?? "-",
+            local,
+            String(pid),
+            String(ppid),
+            name.isEmpty ? "-" : name,
+            user,
+            group,
+            path.isEmpty ? "-" : path,
+            clients.isEmpty ? "-" : clients.joined(separator: ", "),
+        ]
     }
 
-    switch version {
-    case .v4:
-        let sAddr: UInt32 = foreign
-            ? ini.insi_faddr.ina_46.i46a_addr4.s_addr
-            : ini.insi_laddr.ina_46.i46a_addr4.s_addr
-        let bytes = withUnsafeBytes(of: sAddr) { Array($0) }
-        return IpAddr(version: .v4, bytes: bytes)
-    case .v6:
-        let addr6 = foreign ? ini.insi_faddr.ina_6 : ini.insi_laddr.ina_6
-        let bytes = withUnsafeBytes(of: addr6) { Array($0) }
-        return IpAddr(version: .v6, bytes: bytes)
+    static func < (lhs: Row, rhs: Row) -> Bool {
+        if lhs.port != rhs.port { return lhs.port < rhs.port }
+        if lhs.transport != rhs.transport { return lhs.transport.rawValue < rhs.transport.rawValue }
+        if lhs.family != rhs.family { return lhs.family.rawValue < rhs.family.rawValue }
+        if lhs.local != rhs.local {
+            return lhs.local.utf8.lexicographicallyPrecedes(rhs.local.utf8)
+        }
+        return lhs.pid < rhs.pid
     }
 }
 
-private func pidInfo<T>(_ pid: Int32, _ flavor: Int32, _ arg: UInt64, _ value: inout T) -> Int32 {
-    return withUnsafeMutablePointer(to: &value) { ptr in
-        proc_pidinfo(pid, flavor, arg, ptr, Int32(MemoryLayout<T>.size))
-    }
-}
+// MARK: - IpAddr
 
-private func pidFdInfo<T>(_ pid: Int32, _ fd: Int32, _ flavor: Int32, _ value: inout T) -> Int32 {
-    return withUnsafeMutablePointer(to: &value) { ptr in
-        proc_pidfdinfo(pid, fd, flavor, ptr, Int32(MemoryLayout<T>.size))
-    }
-}
+private extension IpAddr {
+    init(ini: in_sockinfo, family: IpVer, foreign: Bool) {
+        let v4 = (ini.insi_vflag & UInt8(INI_IPV4)) != 0
+        let v6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0
 
-// MARK: - Collection
-
-private func listPids() throws -> [Int32] {
-    let needed = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-    if needed <= 0 {
-        throw CliError("could not list processes: errno \(errno)")
-    }
-
-    let count = Int(needed) / MemoryLayout<UInt32>.size
-    var pids = [UInt32](repeating: 0, count: count)
-    let returned = pids.withUnsafeMutableBytes { buffer in
-        proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(buffer.count))
-    }
-    if returned <= 0 {
-        throw CliError("could not list processes: errno \(errno)")
-    }
-
-    let items = Int(returned) / MemoryLayout<UInt32>.size
-    return pids.prefix(items).map { Int32(bitPattern: $0) }
-}
-
-private func collectSockets() throws -> [Socket] {
-    var sockets: [Socket] = []
-    for pid in try listPids() {
-        sockets.append(contentsOf: processSockets(pid))
-    }
-    return sockets
-}
-
-private func processSockets(_ pid: Int32) -> [Socket] {
-    var bsd = proc_bsdinfo()
-    guard pidInfo(pid, Int32(PROC_PIDTBSDINFO), 0, &bsd) > 0 else {
-        return []
-    }
-
-    let nfiles = Int(bsd.pbi_nfiles)
-    if nfiles == 0 { return [] }
-
-    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: nfiles)
-    let returned = fds.withUnsafeMutableBytes { buffer in
-        proc_pidinfo(pid, Int32(PROC_PIDLISTFDS), 0, buffer.baseAddress, Int32(buffer.count))
-    }
-    guard returned > 0 else { return [] }
-
-    let fdCount = Int(returned) / MemoryLayout<proc_fdinfo>.size
-    var sockets: [Socket] = []
-    for i in 0..<fdCount {
-        let fd = fds[i]
-        if fd.proc_fdtype != UInt32(PROX_FDTYPE_SOCKET) { continue }
-
-        var si = socket_fdinfo()
-        guard pidFdInfo(pid, fd.proc_fd, Int32(PROC_PIDFDSOCKETINFO), &si) > 0 else {
-            continue
+        let version: IpVer
+        if v4 && !v6 {
+            version = .v4
+        } else if v6 {
+            version = .v6
+        } else {
+            version = family
         }
 
-        if let socket = Socket(
-            fdinfo: si,
-            pid: pid,
-            ppid: Int32(bitPattern: bsd.pbi_ppid),
-            uid: bsd.pbi_uid,
-            gid: bsd.pbi_gid
-        ) {
-            sockets.append(socket)
+        switch version {
+        case .v4:
+            let address = foreign
+                ? ini.insi_faddr.ina_46.i46a_addr4.s_addr
+                : ini.insi_laddr.ina_46.i46a_addr4.s_addr
+            self.init(version: .v4, bytes: withUnsafeBytes(of: address) { Array($0) })
+        case .v6:
+            let address = foreign ? ini.insi_faddr.ina_6 : ini.insi_laddr.ina_6
+            self.init(version: .v6, bytes: withUnsafeBytes(of: address) { Array($0) })
         }
     }
-    return sockets
+
+    var text: String {
+        switch version {
+        case .v4:
+            return Self.ipv4Text(bytes)
+        case .v6:
+            if let mapped = mappedIPv4 {
+                return Self.ipv4Text(mapped)
+            }
+            return ipv6Text
+        }
+    }
+
+    func endpoint(port: UInt16) -> String {
+        if version == .v6, mappedIPv4 == nil {
+            return "[\(text)]:\(port)"
+        }
+        return "\(text):\(port)"
+    }
+
+    private static func ipv4Text(_ bytes: [UInt8]) -> String {
+        guard bytes.count == ipv4ByteCount else { return "0.0.0.0" }
+        return bytes.map(String.init).joined(separator: ".")
+    }
+
+    private var ipv6Text: String {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let text: String? = bytes.withUnsafeBytes { raw in
+            buffer.withUnsafeMutableBufferPointer { out in
+                guard let ptr = inet_ntop(
+                    AF_INET6_VALUE,
+                    raw.baseAddress,
+                    out.baseAddress,
+                    socklen_t(INET6_ADDRSTRLEN)
+                ) else {
+                    return nil
+                }
+                return String(cString: ptr)
+            }
+        }
+        return text ?? "::"
+    }
+}
+
+// MARK: - Process inspection
+
+private struct ProcessDetails {
+    let name: String
+    let path: String
+
+    init(pid: Int32) {
+        let path = ProcessInspector.path(for: pid)
+        let name = ProcessInspector.name(for: pid)
+        self.path = path
+        self.name = name.isEmpty ? ProcessInspector.baseName(of: path) : name
+    }
+}
+
+private enum ProcessInspector {
+    static func name(for pid: Int32) -> String {
+        readString { buffer in
+            proc_name(pid, buffer.baseAddress, UInt32(buffer.count))
+        }
+    }
+
+    static func path(for pid: Int32) -> String {
+        readString { buffer in
+            proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count))
+        }
+    }
+
+    static func baseName(of path: String) -> String {
+        if path.isEmpty { return "" }
+        var trimmed = path
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        if trimmed == "/" { return "" }
+        if let slash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: slash)...])
+        }
+        return trimmed
+    }
+
+    private static func readString(
+        _ read: (inout UnsafeMutableBufferPointer<CChar>) -> Int32
+    ) -> String {
+        var buffer = [CChar](repeating: 0, count: pidPathInfoMaxSize)
+        let returned = buffer.withUnsafeMutableBufferPointer(read)
+        guard returned > 0 else { return "" }
+        return String(cString: buffer)
+    }
+}
+
+private enum AccountName {
+    static func user(uid: UInt32) -> String {
+        let name = user_from_uid(uid, returnNilForUnknownAccount).map { String(cString: $0) }
+        return format(uid, name: name)
+    }
+
+    static func group(gid: UInt32) -> String {
+        let name = group_from_gid(gid, returnNilForUnknownAccount).map { String(cString: $0) }
+        return format(gid, name: name)
+    }
+
+    private static func format(_ id: UInt32, name: String?) -> String {
+        guard let name, !name.isEmpty else { return "\(id)" }
+        return "\(id) (\(name))"
+    }
+}
+
+// MARK: - Socket collection
+
+private enum SocketCollector {
+    static func collect() throws -> [Socket] {
+        var sockets: [Socket] = []
+        for pid in try listPids() {
+            sockets.append(contentsOf: processSockets(for: pid))
+        }
+        return sockets
+    }
+
+    private static func listPids() throws -> [Int32] {
+        let needed = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        if needed <= 0 {
+            throw LopError("could not list processes: errno \(errno)")
+        }
+
+        let count = Int(needed) / MemoryLayout<UInt32>.size
+        var pids = [UInt32](repeating: 0, count: count)
+        let returned = pids.withUnsafeMutableBytes { buffer in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(buffer.count))
+        }
+        if returned <= 0 {
+            throw LopError("could not list processes: errno \(errno)")
+        }
+
+        let items = Int(returned) / MemoryLayout<UInt32>.size
+        return pids.prefix(items).map { Int32(bitPattern: $0) }
+    }
+
+    private static func processSockets(for pid: Int32) -> [Socket] {
+        var bsd = proc_bsdinfo()
+        guard pidInfo(pid, Int32(PROC_PIDTBSDINFO), 0, &bsd) > 0 else {
+            return []
+        }
+
+        let nfiles = Int(bsd.pbi_nfiles)
+        if nfiles == 0 { return [] }
+
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: nfiles)
+        let returned = fds.withUnsafeMutableBytes { buffer in
+            proc_pidinfo(pid, Int32(PROC_PIDLISTFDS), 0, buffer.baseAddress, Int32(buffer.count))
+        }
+        guard returned > 0 else { return [] }
+
+        let fdCount = Int(returned) / MemoryLayout<proc_fdinfo>.size
+        var sockets: [Socket] = []
+        for fd in fds.prefix(fdCount) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+            var si = socket_fdinfo()
+            guard pidFdInfo(pid, fd.proc_fd, Int32(PROC_PIDFDSOCKETINFO), &si) > 0 else {
+                continue
+            }
+
+            if let socket = Socket(
+                fdinfo: si,
+                pid: pid,
+                ppid: Int32(bitPattern: bsd.pbi_ppid),
+                uid: bsd.pbi_uid,
+                gid: bsd.pbi_gid
+            ) {
+                sockets.append(socket)
+            }
+        }
+        return sockets
+    }
+
+    private static func pidInfo<T>(_ pid: Int32, _ flavor: Int32, _ arg: UInt64, _ value: inout T)
+        -> Int32
+    {
+        withUnsafeMutablePointer(to: &value) { ptr in
+            proc_pidinfo(pid, flavor, arg, ptr, Int32(MemoryLayout<T>.size))
+        }
+    }
+
+    private static func pidFdInfo<T>(_ pid: Int32, _ fd: Int32, _ flavor: Int32, _ value: inout T)
+        -> Int32
+    {
+        withUnsafeMutablePointer(to: &value) { ptr in
+            proc_pidfdinfo(pid, fd, flavor, ptr, Int32(MemoryLayout<T>.size))
+        }
+    }
 }
 
 // MARK: - Row building
 
-private func groupClients(_ sockets: [Socket]) -> Clients {
-    var clients: Clients = [:]
-    for socket in sockets where socket.isActivePeer {
-        let key = ClientKey(family: socket.family, transport: socket.transport, port: socket.localPort)
-        clients[key, default: []].append(
-            (socket.localAddr, formatEndpoint(socket.remoteAddr, socket.remotePort))
-        )
+private struct PeerIndex {
+    private struct Peer {
+        let localAddress: IpAddr
+        let endpoint: String
     }
-    return clients
-}
 
-private func buildRows(_ sockets: [Socket], _ clients: Clients) -> [Row] {
-    var rows: [Row] = []
-    var seen = Set<SeenKey>()
+    private var peersByService: [ServiceKey: [Peer]] = [:]
 
-    for socket in sockets where socket.isOpen {
-        let key = SeenKey(
-            family: socket.family,
-            transport: socket.transport,
-            port: socket.localPort,
-            pid: socket.pid,
-            localAddr: socket.localAddr
-        )
-        if seen.contains(key) { continue }
-        seen.insert(key)
-
-        rows.append(
-            Row(
-                port: socket.localPort,
-                transport: socket.transport,
-                family: socket.family,
-                state: socket.state,
-                local: localEndpoint(socket),
-                pid: socket.pid,
-                ppid: socket.ppid,
-                name: "",
-                user: formatIdName(socket.uid, userFromUid(socket.uid)),
-                group: formatIdName(socket.gid, groupFromGid(socket.gid)),
-                path: "",
-                clients: clientsFor(socket, clients)
+    init(sockets: [Socket]) {
+        for socket in sockets where socket.isActivePeer {
+            peersByService[socket.serviceKey, default: []].append(
+                Peer(
+                    localAddress: socket.localAddr,
+                    endpoint: socket.remoteAddr.endpoint(port: socket.remotePort)
+                )
             )
-        )
-    }
-
-    return rows
-}
-
-private func localEndpoint(_ socket: Socket) -> String {
-    if socket.localAddr.isUnspecified {
-        return "*:\(socket.localPort)"
-    }
-    return formatEndpoint(socket.localAddr, socket.localPort)
-}
-
-private func clientsFor(_ socket: Socket, _ clients: Clients) -> [String] {
-    var endpoints = Set<String>()
-    if let list = clients[ClientKey(family: socket.family, transport: socket.transport, port: socket.localPort)] {
-        for (clientLocal, endpoint) in list {
-            if socket.localAddr.isUnspecified || clientLocal == socket.localAddr {
-                endpoints.insert(endpoint)
-            }
         }
     }
-    return endpoints.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
-}
 
-// MARK: - Process info
-
-private func resolveProcessInfo(_ rows: inout [Row]) {
-    var details: [Int32: (String, String)] = [:]
-    for row in rows where details[row.pid] == nil {
-        details[row.pid] = processDetails(row.pid)
-    }
-
-    for i in rows.indices {
-        if let (name, path) = details[rows[i].pid] {
-            rows[i].name = name
-            rows[i].path = path
+    func endpoints(for socket: Socket) -> [String] {
+        let peers = peersByService[socket.serviceKey] ?? []
+        let visible = peers.filter {
+            socket.localAddr.isUnspecified || $0.localAddress == socket.localAddr
+        }
+        return Set(visible.map(\.endpoint)).sorted {
+            $0.utf8.lexicographicallyPrecedes($1.utf8)
         }
     }
 }
 
-private func processDetails(_ pid: Int32) -> (String, String) {
-    var name = processName(pid)
-    let path = processPath(pid)
+private enum RowBuilder {
+    static func build(from sockets: [Socket], peers: PeerIndex) -> [Row] {
+        var rows: [Row] = []
+        var seen = Set<SeenKey>()
+        var processes: [Int32: ProcessDetails] = [:]
 
-    if name.isEmpty {
-        name = baseName(path)
-    }
+        for socket in sockets where socket.isOpen {
+            let seenKey = SeenKey(
+                service: socket.serviceKey,
+                pid: socket.pid,
+                localAddress: socket.localAddr
+            )
+            guard seen.insert(seenKey).inserted else { continue }
 
-    return (name, path)
-}
-
-private func processName(_ pid: Int32) -> String {
-    var buffer = [CChar](repeating: 0, count: pidPathInfoMaxSize)
-    let returned = buffer.withUnsafeMutableBufferPointer { ptr in
-        proc_name(pid, ptr.baseAddress, UInt32(ptr.count))
-    }
-    guard returned > 0 else { return "" }
-    return String(cString: buffer)
-}
-
-private func processPath(_ pid: Int32) -> String {
-    var buffer = [CChar](repeating: 0, count: pidPathInfoMaxSize)
-    let returned = buffer.withUnsafeMutableBufferPointer { ptr in
-        proc_pidpath(pid, ptr.baseAddress, UInt32(ptr.count))
-    }
-    guard returned > 0 else { return "" }
-    return String(cString: buffer)
-}
-
-private func baseName(_ path: String) -> String {
-    if path.isEmpty { return "" }
-    var trimmed = path
-    while trimmed.count > 1 && trimmed.hasSuffix("/") {
-        trimmed.removeLast()
-    }
-    if trimmed == "/" { return "" }
-    if let slash = trimmed.lastIndex(of: "/") {
-        return String(trimmed[trimmed.index(after: slash)...])
-    }
-    return trimmed
-}
-
-// MARK: - Account names
-
-private func userFromUid(_ uid: UInt32) -> String? {
-    guard let ptr = user_from_uid(uid, returnNilForUnknownAccount) else { return nil }
-    return String(cString: ptr)
-}
-
-private func groupFromGid(_ gid: UInt32) -> String? {
-    guard let ptr = group_from_gid(gid, returnNilForUnknownAccount) else { return nil }
-    return String(cString: ptr)
-}
-
-private func formatIdName(_ id: UInt32, _ name: String?) -> String {
-    if let name, !name.isEmpty {
-        return "\(id) (\(name))"
-    }
-    return "\(id)"
-}
-
-// MARK: - Formatting
-
-private func stateLabel(_ state: Int32?) -> String {
-    guard let state else { return "-" }
-    switch state {
-    case TSI_S_CLOSED_VALUE: return "CLOSED"
-    case TSI_S_LISTEN_VALUE: return "LISTEN"
-    case TSI_S_SYN_SENT_VALUE: return "SYN_SENT"
-    case TSI_S_SYN_RECEIVED_VALUE: return "SYN_RCVD"
-    case TSI_S_ESTABLISHED_VALUE: return "ESTABLISHED"
-    case TSI_S_CLOSE_WAIT_VALUE: return "CLOSE_WAIT"
-    case TSI_S_FIN_WAIT_1_VALUE: return "FIN_WAIT_1"
-    case TSI_S_CLOSING_VALUE: return "CLOSING"
-    case TSI_S_LAST_ACK_VALUE: return "LAST_ACK"
-    case TSI_S_FIN_WAIT_2_VALUE: return "FIN_WAIT_2"
-    case TSI_S_TIME_WAIT_VALUE: return "TIME_WAIT"
-    case TSI_S_RESERVED_VALUE: return "RESERVED"
-    default: return "UNKNOWN"
-    }
-}
-
-private func formatEndpoint(_ addr: IpAddr, _ port: UInt16) -> String {
-    switch addr.version {
-    case .v4:
-        return "\(ipv4String(addr.bytes)):\(port)"
-    case .v6:
-        if let mapped = addr.mappedIPv4 {
-            return "\(ipv4String(mapped)):\(port)"
+            let process = processDetails(for: socket.pid, cache: &processes)
+            rows.append(
+                Row(
+                    port: socket.localPort,
+                    transport: socket.transport,
+                    family: socket.family,
+                    state: socket.state,
+                    local: socket.localEndpoint,
+                    pid: socket.pid,
+                    ppid: socket.ppid,
+                    name: process.name,
+                    user: AccountName.user(uid: socket.uid),
+                    group: AccountName.group(gid: socket.gid),
+                    path: process.path,
+                    clients: peers.endpoints(for: socket)
+                )
+            )
         }
-        return "[\(ipv6String(addr.bytes))]:\(port)"
+
+        return rows
     }
-}
 
-private func ipv4String(_ bytes: [UInt8]) -> String {
-    guard bytes.count == ipv4ByteCount else { return "0.0.0.0" }
-    return "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
-}
-
-private func ipv6String(_ bytes: [UInt8]) -> String {
-    var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-    let text: String? = bytes.withUnsafeBytes { raw in
-        buffer.withUnsafeMutableBufferPointer { out in
-            guard let ptr = inet_ntop(
-                AF_INET6_VALUE,
-                raw.baseAddress,
-                out.baseAddress,
-                socklen_t(INET6_ADDRSTRLEN)
-            ) else {
-                return nil
-            }
-            return String(cString: ptr)
-        }
-    }
-    return text ?? "::"
-}
-
-// MARK: - Sorting
-
-private func sortRows(_ rows: inout [Row]) {
-    rows.sort { a, b in
-        if a.port != b.port { return a.port < b.port }
-        if a.transport.rawValue != b.transport.rawValue {
-            return a.transport.rawValue < b.transport.rawValue
-        }
-        if a.family.rawValue != b.family.rawValue {
-            return a.family.rawValue < b.family.rawValue
-        }
-        if a.local != b.local {
-            return a.local.utf8.lexicographicallyPrecedes(b.local.utf8)
-        }
-        return a.pid < b.pid
+    private static func processDetails(
+        for pid: Int32,
+        cache: inout [Int32: ProcessDetails]
+    ) -> ProcessDetails {
+        if let cached = cache[pid] { return cached }
+        let details = ProcessDetails(pid: pid)
+        cache[pid] = details
+        return details
     }
 }
 
 // MARK: - Output
 
-private func printTable(_ rows: [Row]) {
-    let headers = [
-        "PORT", "TYPE", "PROTO", "STATE", "LOCAL", "PID", "PPID", "NAME", "USER", "GROUP", "PATH",
-        "CLIENTS",
-    ]
+private struct Table {
+    let headers: [String]
+    let rows: [[String]]
 
-    let cells: [[String]] = rows.map { row in
-        [
-            String(row.port),
-            row.transport.label,
-            row.family.label,
-            stateLabel(row.state),
-            row.local,
-            String(row.pid),
-            String(row.ppid),
-            row.name.isEmpty ? "-" : row.name,
-            row.user,
-            row.group,
-            row.path.isEmpty ? "-" : row.path,
-            row.clients.isEmpty ? "-" : row.clients.joined(separator: ", "),
+    func render() -> String {
+        let widths = columnWidths()
+        var lines = [
+            formatted(headers, widths: widths),
+            formatted(widths.map { String(repeating: "-", count: $0) }, widths: widths),
         ]
+        lines.append(contentsOf: rows.map { formatted($0, widths: widths) })
+        return lines.joined(separator: "\n")
     }
 
-    var widths = headers.map { $0.unicodeScalars.count }
-    for row in cells {
-        for (i, cell) in row.enumerated() {
-            widths[i] = max(widths[i], cell.unicodeScalars.count)
-        }
-    }
-
-    func pad(_ text: String, _ width: Int) -> String {
-        let missing = width - text.unicodeScalars.count
-        return missing > 0 ? text + String(repeating: " ", count: missing) : text
-    }
-
-    func printRow(_ row: [String]) {
-        var line = ""
-        for (i, cell) in row.enumerated() {
-            if i == row.count - 1 {
-                line += cell
-            } else {
-                line += pad(cell, widths[i]) + "  "
+    private func columnWidths() -> [Int] {
+        var widths = headers.map { $0.unicodeScalars.count }
+        for row in rows {
+            for (index, cell) in row.enumerated() {
+                widths[index] = max(widths[index], cell.unicodeScalars.count)
             }
         }
-        print(line)
+        return widths
     }
 
-    printRow(headers)
-    printRow(widths.map { String(repeating: "-", count: $0) })
-    for row in cells {
-        printRow(row)
+    private func formatted(_ cells: [String], widths: [Int]) -> String {
+        var line = ""
+        for (index, cell) in cells.enumerated() {
+            if index == cells.count - 1 {
+                line += cell
+            } else {
+                line += pad(cell, to: widths[index]) + "  "
+            }
+        }
+        return line
+    }
+
+    private func pad(_ text: String, to width: Int) -> String {
+        let missing = width - text.unicodeScalars.count
+        return missing > 0 ? text + String(repeating: " ", count: missing) : text
     }
 }
 
@@ -640,27 +682,40 @@ private func printHelp() {
 
 // MARK: - CLI
 
-private struct CliError: Error {
+private struct LopError: Error {
     let message: String
-    init(_ message: String) { self.message = message }
+    let showsUsageHint: Bool
+
+    init(_ message: String, showsUsageHint: Bool = false) {
+        self.message = message
+        self.showsUsageHint = showsUsageHint
+    }
+
+    var exitCode: Int32 {
+        showsUsageHint ? usageErrorExitCode : failureExitCode
+    }
+
+    static func usage(_ message: String) -> LopError {
+        LopError(message, showsUsageHint: true)
+    }
 }
 
 private enum Command {
     case run
     case help
     case version
-}
 
-private func parseArgs() throws -> Command {
-    switch CommandLine.arguments.dropFirst().first {
-    case nil:
-        return .run
-    case "-h", "--help":
-        return .help
-    case "-V", "--version":
-        return .version
-    case let other?:
-        throw CliError("unknown argument: \(other)")
+    init(arguments: [String]) throws {
+        switch arguments.first {
+        case nil:
+            self = .run
+        case "-h", "--help":
+            self = .help
+        case "-V", "--version":
+            self = .version
+        case let other?:
+            throw LopError.usage("unknown argument: \(other)")
+        }
     }
 }
 
@@ -673,42 +728,40 @@ private func warnIfNotRoot() {
     }
 }
 
-private func run() throws {
-    warnIfNotRoot()
-
-    let sockets = try collectSockets()
-    let clients = groupClients(sockets)
-    var rows = buildRows(sockets, clients)
-
-    resolveProcessInfo(&rows)
-    sortRows(&rows)
-    printTable(rows)
-}
-
 private func writeStderr(_ text: String) {
     fputs(text, stderr)
 }
 
-do {
-    switch try parseArgs() {
-    case .help:
-        printHelp()
-        exit(successExitCode)
-    case .version:
-        print("lop \(currentVersion())")
-        exit(successExitCode)
-    case .run:
-        break
-    }
-} catch let error as CliError {
-    writeStderr("lop: \(error.message)\n")
-    writeStderr("Try 'lop --help'.\n")
-    exit(usageErrorExitCode)
+private func run() throws {
+    warnIfNotRoot()
+
+    let sockets = try SocketCollector.collect()
+    let peers = PeerIndex(sockets: sockets)
+    let rows = RowBuilder.build(from: sockets, peers: peers).sorted()
+    print(Table(headers: Row.headers, rows: rows.map { $0.cells }).render())
 }
 
-do {
-    try run()
-} catch let error as CliError {
-    writeStderr("lop: \(error.message)\n")
-    exit(failureExitCode)
+private func runMain(arguments: [String]) -> Int32 {
+    do {
+        switch try Command(arguments: arguments) {
+        case .help:
+            printHelp()
+        case .version:
+            print("lop \(currentVersion())")
+        case .run:
+            try run()
+        }
+        return successExitCode
+    } catch let error as LopError {
+        writeStderr("lop: \(error.message)\n")
+        if error.showsUsageHint {
+            writeStderr("Try 'lop --help'.\n")
+        }
+        return error.exitCode
+    } catch {
+        writeStderr("lop: \(error)\n")
+        return failureExitCode
+    }
 }
+
+exit(runMain(arguments: Array(CommandLine.arguments.dropFirst())))
