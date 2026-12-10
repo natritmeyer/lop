@@ -7,11 +7,8 @@ SRC       := lop.swift
 PLIST     := Info.plist
 BUILDDIR  := .build
 
-# Embed Info.plist in the executable so Bundle.main can report the version
-# even when the binary is copied away from the source tree.
 PLISTFLAGS := -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker $(PLIST)
 
-# Minimum macOS version for universal (arm64 + x86_64) builds.
 MACOS_MIN ?= 11.0
 
 SWIFTFLAGS ?= -O

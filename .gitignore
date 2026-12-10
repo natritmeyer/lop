@@ -1,4 +1,5 @@
 /lop
+*.dSYM
 /.build
 /target
 .DS_Store

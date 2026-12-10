@@ -1,43 +1,40 @@
-// lop — List Open Ports (Swift port of the Rust implementation).
-//
-// Enumerates every process through macOS libproc, walks its socket file
-// descriptors, and prints one row per listening/open port. Connected peers
-// are matched to the listening port they belong to.
-//
-// Build: make (embeds Info.plist), or swiftc lop.swift
-
 import Darwin
 import Foundation
 
 // MARK: - Version
 
-/// The version comes exclusively from `Info.plist`
-/// (`CFBundleShortVersionString`). `make` embeds the plist in the executable;
-/// a plain `swiftc lop.swift` build only works if an `Info.plist` sits next to
-/// the binary.
 private func currentVersion() -> String {
     guard let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
         as? String,
         !value.isEmpty
     else {
         fputs("lop: no version found; rebuild with 'make' to embed Info.plist\n", stderr)
-        exit(1)
+        exit(failureExitCode)
     }
     return value
 }
 
 // MARK: - Constants
 
-// PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN (MAXPATHLEN is 1024).
-private let pidPathInfoMaxSize = 4 * 1024
+private let pidPathInfoMaxSize = Int(4 * MAXPATHLEN)
 
-// Darwin values from <sys/socket.h> / <netinet/in.h>.
+private let ipv4ByteCount = MemoryLayout<in_addr>.size
+private let ipv6ByteCount = MemoryLayout<in6_addr>.size
+private let ipv4MappedPrefixLength = ipv6ByteCount - ipv4ByteCount
+private let ipv4MappedPrefix: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+
+private let returnNilForUnknownAccount: Int32 = 1
+private let rootUserId: uid_t = 0
+
+private let successExitCode: Int32 = 0
+private let failureExitCode: Int32 = 1
+private let usageErrorExitCode: Int32 = 2
+
 private let AF_INET_VALUE = Int32(AF_INET)
 private let AF_INET6_VALUE = Int32(AF_INET6)
 private let IPPROTO_TCP_VALUE = Int32(IPPROTO_TCP)
 private let IPPROTO_UDP_VALUE = Int32(IPPROTO_UDP)
 
-// TCP states from <sys/proc_info.h>.
 private let TSI_S_CLOSED_VALUE = Int32(TSI_S_CLOSED)
 private let TSI_S_LISTEN_VALUE = Int32(TSI_S_LISTEN)
 private let TSI_S_SYN_SENT_VALUE = Int32(TSI_S_SYN_SENT)
@@ -51,7 +48,6 @@ private let TSI_S_FIN_WAIT_2_VALUE = Int32(TSI_S_FIN_WAIT_2)
 private let TSI_S_TIME_WAIT_VALUE = Int32(TSI_S_TIME_WAIT)
 private let TSI_S_RESERVED_VALUE = Int32(TSI_S_RESERVED)
 
-// TCP states that describe a live peer connection.
 private let activeTcpStates: Set<Int32> = [
     TSI_S_SYN_RECEIVED_VALUE,
     TSI_S_ESTABLISHED_VALUE,
@@ -65,8 +61,8 @@ private let activeTcpStates: Set<Int32> = [
 // MARK: - Basic types
 
 private enum IpVer: Int, Hashable {
-    case v4 = 0
-    case v6 = 1
+    case v4
+    case v6
 
     var label: String {
         switch self {
@@ -77,8 +73,8 @@ private enum IpVer: Int, Hashable {
 }
 
 private enum Transport: Int, Hashable {
-    case tcp = 0
-    case udp = 1
+    case tcp
+    case udp
 
     var label: String {
         switch self {
@@ -88,7 +84,6 @@ private enum Transport: Int, Hashable {
     }
 }
 
-/// A 4- or 16-byte network address, stored in wire order.
 private struct IpAddr: Hashable {
     let version: IpVer
     let bytes: [UInt8]
@@ -97,12 +92,10 @@ private struct IpAddr: Hashable {
         bytes.allSatisfy { $0 == 0 }
     }
 
-    /// A dual-stack v6 address may carry an IPv4-mapped peer.
     var mappedIPv4: [UInt8]? {
-        guard version == .v6, bytes.count == 16 else { return nil }
-        let prefix: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
-        guard Array(bytes[0..<12]) == prefix else { return nil }
-        return Array(bytes[12..<16])
+        guard version == .v6, bytes.count == ipv6ByteCount else { return nil }
+        guard Array(bytes[0..<ipv4MappedPrefixLength]) == ipv4MappedPrefix else { return nil }
+        return Array(bytes[ipv4MappedPrefixLength..<ipv6ByteCount])
     }
 }
 
@@ -169,10 +162,6 @@ private struct Socket {
         self.state = state
     }
 
-    /// A port is "open" if it can accept connections:
-    ///  * TCP: the socket is listening.
-    ///  * UDP: the socket is bound and not connected (connected UDP sockets
-    ///    are treated as peers, not as services).
     var isOpen: Bool {
         if localPort == 0 { return false }
         switch transport {
@@ -185,7 +174,6 @@ private struct Socket {
         remotePort != 0 && !remoteAddr.isUnspecified
     }
 
-    /// A socket that has a meaningful peer connection (either end of it).
     var isActivePeer: Bool {
         if !hasPeer || isOpen { return false }
         switch transport {
@@ -231,16 +219,10 @@ private typealias Clients = [ClientKey: [(IpAddr, String)]]
 
 // MARK: - libproc helpers
 
-/// Read the active `soi_proto` union variant.
 private func readPort(_ raw: Int32) -> UInt16 {
-    // Ports are stored in network byte order in libproc's structures.
     return UInt16(bigEndian: UInt16(truncatingIfNeeded: raw))
 }
 
-/// IPv4 addresses live in the trailing `in_addr` of `in4in6_addr`; IPv6
-/// addresses use the full `in6_addr`. `insi_vflag` says which layout the
-/// kernel actually used: a dual-stack v6 socket reports an IPv4 peer with
-/// only `INI_IPV4` set, even though `soi_family` is `AF_INET6`.
 private func readAddr(_ ini: in_sockinfo, family: IpVer, foreign: Bool) -> IpAddr {
     let v4 = (ini.insi_vflag & UInt8(INI_IPV4)) != 0
     let v6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0
@@ -256,8 +238,6 @@ private func readAddr(_ ini: in_sockinfo, family: IpVer, foreign: Bool) -> IpAdd
 
     switch version {
     case .v4:
-        // `s_addr` is stored in network byte order, so its native memory
-        // bytes are the address octets in order.
         let sAddr: UInt32 = foreign
             ? ini.insi_faddr.ina_46.i46a_addr4.s_addr
             : ini.insi_laddr.ina_46.i46a_addr4.s_addr
@@ -314,7 +294,6 @@ private func collectSockets() throws -> [Socket] {
 private func processSockets(_ pid: Int32) -> [Socket] {
     var bsd = proc_bsdinfo()
     guard pidInfo(pid, Int32(PROC_PIDTBSDINFO), 0, &bsd) > 0 else {
-        // Usually EPERM for other users' processes when not root.
         return []
     }
 
@@ -369,8 +348,6 @@ private func buildRows(_ sockets: [Socket], _ clients: Clients) -> [Row] {
     var seen = Set<SeenKey>()
 
     for socket in sockets where socket.isOpen {
-        // Some processes expose the same bound socket through more than one
-        // descriptor; collapse exact duplicates.
         let key = SeenKey(
             family: socket.family,
             transport: socket.transport,
@@ -413,8 +390,6 @@ private func clientsFor(_ socket: Socket, _ clients: Clients) -> [String] {
     var endpoints = Set<String>()
     if let list = clients[ClientKey(family: socket.family, transport: socket.transport, port: socket.localPort)] {
         for (clientLocal, endpoint) in list {
-            // A socket bound to a concrete address only owns the peers that
-            // arrived on that address; a wildcard listener owns them all.
             if socket.localAddr.isUnspecified || clientLocal == socket.localAddr {
                 endpoints.insert(endpoint)
             }
@@ -468,7 +443,6 @@ private func processPath(_ pid: Int32) -> String {
     return String(cString: buffer)
 }
 
-/// Equivalent to `Path::file_name` for the common cases.
 private func baseName(_ path: String) -> String {
     if path.isEmpty { return "" }
     var trimmed = path
@@ -485,12 +459,12 @@ private func baseName(_ path: String) -> String {
 // MARK: - Account names
 
 private func userFromUid(_ uid: UInt32) -> String? {
-    guard let ptr = user_from_uid(uid, 1) else { return nil }
+    guard let ptr = user_from_uid(uid, returnNilForUnknownAccount) else { return nil }
     return String(cString: ptr)
 }
 
 private func groupFromGid(_ gid: UInt32) -> String? {
-    guard let ptr = group_from_gid(gid, 1) else { return nil }
+    guard let ptr = group_from_gid(gid, returnNilForUnknownAccount) else { return nil }
     return String(cString: ptr)
 }
 
@@ -527,8 +501,6 @@ private func formatEndpoint(_ addr: IpAddr, _ port: UInt16) -> String {
     case .v4:
         return "\(ipv4String(addr.bytes)):\(port)"
     case .v6:
-        // A dual-stack v6 listener reports IPv4 peers as IPv4-mapped
-        // addresses; show them the way the user expects to see them.
         if let mapped = addr.mappedIPv4 {
             return "\(ipv4String(mapped)):\(port)"
         }
@@ -537,7 +509,7 @@ private func formatEndpoint(_ addr: IpAddr, _ port: UInt16) -> String {
 }
 
 private func ipv4String(_ bytes: [UInt8]) -> String {
-    guard bytes.count == 4 else { return "0.0.0.0" }
+    guard bytes.count == ipv4ByteCount else { return "0.0.0.0" }
     return "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
 }
 
@@ -693,7 +665,7 @@ private func parseArgs() throws -> Command {
 }
 
 private func warnIfNotRoot() {
-    if geteuid() != 0 && isatty(STDERR_FILENO) != 0 {
+    if geteuid() != rootUserId && isatty(STDERR_FILENO) != 0 {
         fputs(
             "lop: warning: not running as root; processes owned by other users may be hidden\n",
             stderr
@@ -721,22 +693,22 @@ do {
     switch try parseArgs() {
     case .help:
         printHelp()
-        exit(0)
+        exit(successExitCode)
     case .version:
         print("lop \(currentVersion())")
-        exit(0)
+        exit(successExitCode)
     case .run:
         break
     }
 } catch let error as CliError {
     writeStderr("lop: \(error.message)\n")
     writeStderr("Try 'lop --help'.\n")
-    exit(2)
+    exit(usageErrorExitCode)
 }
 
 do {
     try run()
 } catch let error as CliError {
     writeStderr("lop: \(error.message)\n")
-    exit(1)
+    exit(failureExitCode)
 }
