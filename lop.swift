@@ -150,6 +150,75 @@ private struct IpAddr: Hashable {
     }
 }
 
+private extension IpAddr {
+    init(ini: in_sockinfo, family: IpVer, foreign: Bool) {
+        let v4 = (ini.insi_vflag & UInt8(INI_IPV4)) != 0
+        let v6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0
+
+        let version: IpVer
+        if v4 && !v6 {
+            version = .v4
+        } else if v6 {
+            version = .v6
+        } else {
+            version = family
+        }
+
+        switch version {
+        case .v4:
+            let address = foreign
+                ? ini.insi_faddr.ina_46.i46a_addr4.s_addr
+                : ini.insi_laddr.ina_46.i46a_addr4.s_addr
+            self.init(version: .v4, bytes: withUnsafeBytes(of: address) { Array($0) })
+        case .v6:
+            let address = foreign ? ini.insi_faddr.ina_6 : ini.insi_laddr.ina_6
+            self.init(version: .v6, bytes: withUnsafeBytes(of: address) { Array($0) })
+        }
+    }
+
+    var text: String {
+        switch version {
+        case .v4:
+            return Self.ipv4Text(bytes)
+        case .v6:
+            if let mapped = mappedIPv4 {
+                return Self.ipv4Text(mapped)
+            }
+            return ipv6Text
+        }
+    }
+
+    func endpoint(port: UInt16) -> String {
+        if version == .v6, mappedIPv4 == nil {
+            return "[\(text)]:\(port)"
+        }
+        return "\(text):\(port)"
+    }
+
+    private static func ipv4Text(_ bytes: [UInt8]) -> String {
+        guard bytes.count == ipv4ByteCount else { return "0.0.0.0" }
+        return bytes.map(String.init).joined(separator: ".")
+    }
+
+    private var ipv6Text: String {
+        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let text: String? = bytes.withUnsafeBytes { raw in
+            buffer.withUnsafeMutableBufferPointer { out in
+                guard let ptr = inet_ntop(
+                    AF_INET6_VALUE,
+                    raw.baseAddress,
+                    out.baseAddress,
+                    socklen_t(INET6_ADDRSTRLEN)
+                ) else {
+                    return nil
+                }
+                return String(cString: ptr)
+            }
+        }
+        return text ?? "::"
+    }
+}
+
 private struct ServiceKey: Hashable {
     let family: IpVer
     let transport: Transport
@@ -256,6 +325,8 @@ private struct Socket {
     }
 }
 
+// MARK: - Rows
+
 private struct Row: Comparable {
     static let headers = [
         "PORT", "TYPE", "PROTO", "STATE", "LOCAL", "PID", "PPID", "NAME", "USER", "GROUP", "PATH",
@@ -300,77 +371,6 @@ private struct Row: Comparable {
             return lhs.local.utf8.lexicographicallyPrecedes(rhs.local.utf8)
         }
         return lhs.pid < rhs.pid
-    }
-}
-
-// MARK: - IpAddr
-
-private extension IpAddr {
-    init(ini: in_sockinfo, family: IpVer, foreign: Bool) {
-        let v4 = (ini.insi_vflag & UInt8(INI_IPV4)) != 0
-        let v6 = (ini.insi_vflag & UInt8(INI_IPV6)) != 0
-
-        let version: IpVer
-        if v4 && !v6 {
-            version = .v4
-        } else if v6 {
-            version = .v6
-        } else {
-            version = family
-        }
-
-        switch version {
-        case .v4:
-            let address = foreign
-                ? ini.insi_faddr.ina_46.i46a_addr4.s_addr
-                : ini.insi_laddr.ina_46.i46a_addr4.s_addr
-            self.init(version: .v4, bytes: withUnsafeBytes(of: address) { Array($0) })
-        case .v6:
-            let address = foreign ? ini.insi_faddr.ina_6 : ini.insi_laddr.ina_6
-            self.init(version: .v6, bytes: withUnsafeBytes(of: address) { Array($0) })
-        }
-    }
-
-    var text: String {
-        switch version {
-        case .v4:
-            return Self.ipv4Text(bytes)
-        case .v6:
-            if let mapped = mappedIPv4 {
-                return Self.ipv4Text(mapped)
-            }
-            return ipv6Text
-        }
-    }
-
-    func endpoint(port: UInt16) -> String {
-        if version == .v6, mappedIPv4 == nil {
-            return "[\(text)]:\(port)"
-        }
-        return "\(text):\(port)"
-    }
-
-    private static func ipv4Text(_ bytes: [UInt8]) -> String {
-        guard bytes.count == ipv4ByteCount else { return "0.0.0.0" }
-        return bytes.map(String.init).joined(separator: ".")
-    }
-
-    private var ipv6Text: String {
-        var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        let text: String? = bytes.withUnsafeBytes { raw in
-            buffer.withUnsafeMutableBufferPointer { out in
-                guard let ptr = inet_ntop(
-                    AF_INET6_VALUE,
-                    raw.baseAddress,
-                    out.baseAddress,
-                    socklen_t(INET6_ADDRSTRLEN)
-                ) else {
-                    return nil
-                }
-                return String(cString: ptr)
-            }
-        }
-        return text ?? "::"
     }
 }
 
@@ -423,6 +423,8 @@ private enum ProcessInspector {
         return String(cString: buffer)
     }
 }
+
+// MARK: - Accounts
 
 private enum AccountName {
     static func user(uid: UInt32) -> String {
@@ -646,6 +648,8 @@ private struct Table {
         return missing > 0 ? text + String(repeating: " ", count: missing) : text
     }
 }
+
+// MARK: - Help
 
 private func printHelp() {
     print(
